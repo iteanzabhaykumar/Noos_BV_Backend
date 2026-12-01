@@ -1,0 +1,283 @@
+# ============================================================
+# CI/CD Pipeline — Noos & BV Backend
+# Source:  GitHub Enterprise
+# Target:  AWS Linux Server (Docker + ECR)
+# Alerts:  Slack Webhook
+# ============================================================
+#
+# Required GitHub Secrets (Settings → Secrets → Actions):
+#   AWS_ACCESS_KEY_ID          IAM user with ECR push + S3 write + EC2 describe
+#   AWS_SECRET_ACCESS_KEY      IAM secret
+#   AWS_REGION                 e.g. ap-south-1
+#   AWS_ACCOUNT_ID             12-digit AWS account number
+#   ECR_REPOSITORY             ECR repo name  e.g. noos-bv-backend
+#   PROD_HOST                  AWS server IP or hostname
+#   PROD_USER                  SSH user  e.g. ec2-user / ubuntu
+#   SSH_PRIVATE_KEY            PEM private key (full content, including headers)
+#   S3_BACKUP_BUCKET           Backup S3 bucket name
+#   SLACK_WEBHOOK_URL          Slack incoming webhook URL
+# ============================================================
+
+name: CI/CD — Build · Deploy · Alert
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+    paths-ignore:
+      - "*.md"
+      - ".gitignore"
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: "Force deploy without running tests"
+        required: false
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+
+# Cancel any in-progress run for the same branch/ref
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CONTAINER_NAME: noos-bv-backend
+  APP_PORT: "8040"
+  APP_DIR: /opt/noos-bv-backend
+
+# ─────────────────────────────────────────
+# JOB 1 — Run Tests & Lint
+# ─────────────────────────────────────────
+jobs:
+  test:
+    name: Test & Lint
+    # If using GHE self-hosted runners, replace 'ubuntu-latest' with 'self-hosted'
+    runs-on: ubuntu-latest
+    if: github.event.inputs.force_deploy != 'true'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Run pytest (if tests exist)
+        run: |
+          if [ -d "tests" ]; then
+            python -m pytest tests/ -v --tb=short --junitxml=test-results.xml
+          else
+            echo "No tests/ directory found — skipping unit tests."
+          fi
+
+      - name: Lint with flake8
+        run: |
+          pip install flake8 --quiet
+          flake8 app/ \
+            --max-line-length=120 \
+            --exclude=__pycache__,__init__.py \
+            --count \
+            --statistics \
+            || true          # non-blocking — change to '&& true' to make blocking
+
+  # ─────────────────────────────────────────
+  # JOB 2 — Semantic Version Bump
+  # ─────────────────────────────────────────
+  version:
+    name: Bump Version
+    runs-on: ubuntu-latest
+    needs: test
+    if: always() && (needs.test.result == 'success' || needs.test.result == 'skipped')
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      sha_short: ${{ steps.sha.outputs.sha_short }}
+
+    steps:
+      - name: Checkout code (with full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get short commit SHA
+        id: sha
+        run: echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Bump patch version in VERSION file
+        id: bump
+        run: |
+          if [ -f VERSION ]; then
+            CURRENT=$(cat VERSION | tr -d '[:space:]')
+          else
+            CURRENT="1.0.0"
+          fi
+          IFS='.' read -r maj min patch <<< "$CURRENT"
+          patch=$((patch + 1))
+          NEW_VERSION="${maj}.${min}.${patch}"
+          echo "$NEW_VERSION" > VERSION
+          echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
+          echo "Bumped: $CURRENT → $NEW_VERSION"
+
+      - name: Commit version bump
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add VERSION
+          git diff --staged --quiet || \
+            git commit -m "chore: bump version to $(cat VERSION) [skip ci]"
+          git push
+
+  # ─────────────────────────────────────────
+  # JOB 3 — Build Docker Image → Push to ECR
+  # ─────────────────────────────────────────
+  build-push:
+    name: Build & Push to AWS ECR
+    runs-on: ubuntu-latest
+    needs: version
+    outputs:
+      image_uri: ${{ steps.build.outputs.image_uri }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push Docker image
+        id: build
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: "${{ needs.version.outputs.version }}-${{ needs.version.outputs.sha_short }}"
+        run: |
+          VERSIONED="${ECR_REGISTRY}/${{ secrets.ECR_REPOSITORY }}:${IMAGE_TAG}"
+          LATEST="${ECR_REGISTRY}/${{ secrets.ECR_REPOSITORY }}:latest"
+
+          echo "Building: $VERSIONED"
+          docker build -t "$VERSIONED" -t "$LATEST" .
+          docker push "$VERSIONED"
+          docker push "$LATEST"
+
+          echo "image_uri=$VERSIONED" >> $GITHUB_OUTPUT
+          echo "Pushed → $VERSIONED"
+
+  # ─────────────────────────────────────────
+  # JOB 4 — Deploy to AWS Linux Server via SSH
+  # ─────────────────────────────────────────
+  deploy:
+    name: Deploy to AWS Production
+    runs-on: ubuntu-latest
+    needs: [version, build-push]
+    environment: production        # Requires manual approval if configured
+
+    steps:
+      - name: Checkout (for script files)
+        uses: actions/checkout@v4
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          IMAGE_URI:             ${{ needs.build-push.outputs.image_uri }}
+          APP_VERSION:           ${{ needs.version.outputs.version }}
+          COMMIT_SHA:            ${{ needs.version.outputs.sha_short }}
+          AWS_ACCESS_KEY_ID:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION:            ${{ secrets.AWS_REGION }}
+          S3_BACKUP_BUCKET:      ${{ secrets.S3_BACKUP_BUCKET }}
+        with:
+          host:     ${{ secrets.PROD_HOST }}
+          username: ${{ secrets.PROD_USER }}
+          key:      ${{ secrets.SSH_PRIVATE_KEY }}
+          port:     22
+          envs:     IMAGE_URI,APP_VERSION,COMMIT_SHA,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY,AWS_REGION,S3_BACKUP_BUCKET
+          script_stop: true      # abort SSH session on first error
+          script: |
+            set -euo pipefail
+            echo "==========[ DEPLOY START: $APP_VERSION ($COMMIT_SHA) ]=========="
+
+            # Ensure scripts are executable
+            chmod +x ${{ env.APP_DIR }}/scripts/*.sh
+
+            # Step 1: Backup current deployment to S3
+            ${{ env.APP_DIR }}/scripts/backup.sh
+
+            # Step 2: Pull image from ECR & restart container
+            ${{ env.APP_DIR }}/scripts/deploy.sh "$IMAGE_URI" "$APP_VERSION" "$COMMIT_SHA"
+
+            echo "==========[ DEPLOY SUCCESS: $APP_VERSION ]=========="
+
+  # ─────────────────────────────────────────
+  # JOB 5 — Slack Alert (always runs)
+  # ─────────────────────────────────────────
+  notify:
+    name: Slack Alert
+    runs-on: ubuntu-latest
+    needs: [version, build-push, deploy]
+    if: always()
+
+    steps:
+      - name: Send Slack notification
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "${{ needs.deploy.result == 'success' && '✅ Deployment Successful' || '❌ Deployment Failed' }}",
+                    "emoji": true
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    { "type": "mrkdwn", "text": "*Application:*\nNoos & BV Backend" },
+                    { "type": "mrkdwn", "text": "*Environment:*\nProduction (AWS)" },
+                    { "type": "mrkdwn", "text": "*Version:*\n`${{ needs.version.outputs.version }}`" },
+                    { "type": "mrkdwn", "text": "*Commit:*\n`${{ needs.version.outputs.sha_short }}`" },
+                    { "type": "mrkdwn", "text": "*Branch:*\n`${{ github.ref_name }}`" },
+                    { "type": "mrkdwn", "text": "*Triggered by:*\n${{ github.actor }}" }
+                  ]
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": { "type": "plain_text", "text": "View Pipeline Run" },
+                      "url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+                    }
+                  ]
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Test: *${{ needs.test.result || 'skipped' }}* | Build: *${{ needs.build-push.result }}* | Deploy: *${{ needs.deploy.result }}*"
+                    }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL:  ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

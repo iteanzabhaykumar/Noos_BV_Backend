@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+gunicorn
+python-dotenv
+pandas
+polars
+duckdb
+psycopg2-binary
+pyarrow
